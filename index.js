@@ -6,6 +6,9 @@ const { createClient } = require("@supabase/supabase-js");
 const PORTA = process.env.PORT || 3000;
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_KEY;
+// Usuaria dona do GET /transacoes (usuario 1 = Claudia). Nao e segredo, mas
+// pode ser trocada pela variavel de ambiente USUARIO_ID sem mexer no codigo.
+const USUARIO_ID = process.env.USUARIO_ID || "56110a42-9830-45a4-a00e-dc1239b34713";
 
 // Sem as credenciais o servidor nao tem como gravar nada: melhor parar logo
 // na subida do que aceitar requisicoes e falhar em todas.
@@ -58,8 +61,24 @@ function lerData(data) {
 
 const TIPOS = ["entrada", "saida"];
 
+// Aceita somente "AAAA-MM" com mes de 01 a 12. Devolve o intervalo
+// [primeiro dia do mes, primeiro dia do mes seguinte) ou null.
+function lerMes(mes) {
+  if (typeof mes !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(mes)) return null;
+  const [ano, m] = mes.split("-").map(Number);
+  const proximo = m === 12 ? `${ano + 1}-01` : `${ano}-${String(m + 1).padStart(2, "0")}`;
+  return { inicio: `${mes}-01`, fim: `${proximo}-01` };
+}
+
+// Soma em centavos inteiros para nao acumular erro de ponto flutuante.
+function centavos(valor) {
+  return Math.round(Number(valor) * 100);
+}
+
+const TAMANHO_PAGINA = 1000; // limite padrao de linhas por consulta no Supabase
+
 app.get("/health", (req, res) => {
-  res.status(200).json({ servico: "financas-claudia", versao: "1.1.0" });
+  res.status(200).json({ servico: "financas-claudia", versao: "1.2.0" });
 });
 
 app.post("/lancamentos", async (req, res) => {
@@ -121,6 +140,55 @@ app.post("/lancamentos", async (req, res) => {
     // Falha de rede ou outra excecao inesperada ao falar com o Supabase.
     console.error("Erro ao falar com o Supabase:", err);
     return res.status(500).json({ erro: "falha_ao_gravar" });
+  }
+});
+
+app.get("/transacoes", async (req, res) => {
+  const periodo = lerMes(req.query.mes);
+  if (periodo === null) {
+    return res.status(400).json({ erro: "mes_invalido", formato_esperado: "AAAA-MM" });
+  }
+
+  try {
+    // Busca em paginas para nao perder linhas se o mes passar de 1000 lancamentos.
+    const lancamentos = [];
+    for (let de = 0; ; de += TAMANHO_PAGINA) {
+      const { data, error } = await supabase
+        .from("lancamentos")
+        .select("lancamento_id, conta_id, categoria_id, tipo, valor, data_lancamento, descricao")
+        .eq("user_id", USUARIO_ID)
+        .gte("data_lancamento", periodo.inicio)
+        .lt("data_lancamento", periodo.fim)
+        .order("data_lancamento", { ascending: true })
+        .order("lancamento_id", { ascending: true })
+        .range(de, de + TAMANHO_PAGINA - 1);
+
+      if (error) {
+        console.error("Supabase recusou a consulta:", error);
+        return res.status(500).json({ erro: "falha_ao_consultar" });
+      }
+      lancamentos.push(...data);
+      if (data.length < TAMANHO_PAGINA) break;
+    }
+
+    const soma = { entrada: 0, saida: 0 };
+    for (const l of lancamentos) {
+      if (l.tipo in soma) soma[l.tipo] += centavos(l.valor);
+    }
+
+    return res.status(200).json({
+      mes: req.query.mes,
+      quantidade: lancamentos.length,
+      totais: {
+        entrada: soma.entrada / 100,
+        saida: soma.saida / 100,
+        saldo: (soma.entrada - soma.saida) / 100,
+      },
+      lancamentos,
+    });
+  } catch (err) {
+    console.error("Erro ao falar com o Supabase:", err);
+    return res.status(500).json({ erro: "falha_ao_consultar" });
   }
 });
 
