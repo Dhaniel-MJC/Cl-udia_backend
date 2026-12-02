@@ -1,5 +1,6 @@
 require("dotenv").config({ quiet: true });
 
+const crypto = require("node:crypto");
 const express = require("express");
 const { createClient } = require("@supabase/supabase-js");
 
@@ -22,6 +23,128 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
 });
 
 const app = express();
+
+// ---------------------------------------------------------------------------
+// Webhook do Tally. Registrado ANTES do express.json() global: o segredo e
+// conferido antes de ler o corpo, entao quem nao tem o segredo recebe 401
+// sem que nada seja lido nem enviado ao banco.
+// ---------------------------------------------------------------------------
+
+const TALLY_SECRET = process.env.TALLY_SECRET;
+if (!TALLY_SECRET) {
+  console.warn("TALLY_SECRET nao definido: POST /webhooks/tally vai recusar tudo com 401.");
+}
+
+// Compara em tempo constante para nao revelar o segredo pelo tempo de resposta.
+// Os dois lados viram hash SHA-256 para ter o mesmo tamanho (exigencia do timingSafeEqual).
+function segredoConfere(recebido) {
+  if (!TALLY_SECRET || typeof recebido !== "string") return false;
+  const a = crypto.createHash("sha256").update(recebido).digest();
+  const b = crypto.createHash("sha256").update(TALLY_SECRET).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function exigirSegredoTally(req, res, next) {
+  if (!segredoConfere(req.get("x-tally-secret"))) {
+    return res.status(401).json({ erro: "nao_autorizado" });
+  }
+  next();
+}
+
+// "1.250,80" -> 1250.8 | "1250,80" -> 1250.8 | "45,9" -> 45.9 | "300" -> 300
+// Recusa formato americano ("1,250.80") e qualquer outra coisa. Converte via
+// centavos inteiros para nao introduzir erro de ponto flutuante.
+function lerValorBR(texto) {
+  if (typeof texto !== "string") return null;
+  const t = texto.trim();
+  const m = /^(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d{1,2}))?$/.exec(t);
+  if (!m) return null;
+  const inteiro = Number(m[1].replace(/\./g, ""));
+  const cent = Number((m[2] || "0").padEnd(2, "0"));
+  const total = inteiro * 100 + cent;
+  return Number.isSafeInteger(total) ? total / 100 : null;
+}
+
+// "05/05/2025" -> "2025-05-05"; recusa datas que nao existem (31/02/2025).
+function lerDataBR(texto) {
+  if (typeof texto !== "string") return null;
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(texto.trim());
+  return m ? lerData(`${m[3]}-${m[2]}-${m[1]}`) : null;
+}
+
+app.post("/webhooks/tally", exigirSegredoTally, express.json(), async (req, res) => {
+  const dados = req.body && req.body.data;
+  const campos = dados && dados.fields;
+  if (!campos || typeof campos !== "object") {
+    return res.status(400).json({ erro: "payload_invalido" });
+  }
+
+  const valor = lerValorBR(campos.valor);
+  if (valor === null || valor <= 0) return res.status(400).json({ erro: "valor_invalido" });
+
+  const data_lancamento = lerDataBR(campos.data);
+  if (data_lancamento === null) return res.status(400).json({ erro: "data_invalida" });
+
+  if (typeof campos.email !== "string" || !campos.email.includes("@")) {
+    return res.status(400).json({ erro: "email_invalido" });
+  }
+
+  if (campos.descricao != null && typeof campos.descricao !== "string") {
+    return res.status(400).json({ erro: "descricao_invalida" });
+  }
+
+  // Conta e categoria em que os lancamentos do formulario caem.
+  const conta_id = lerId(process.env.TALLY_CONTA_ID);
+  const categoria_id = lerId(process.env.TALLY_CATEGORIA_ID);
+  if (conta_id === null || categoria_id === null) {
+    console.error("Defina TALLY_CONTA_ID e TALLY_CATEGORIA_ID nas variaveis de ambiente.");
+    return res.status(500).json({ erro: "webhook_nao_configurado" });
+  }
+
+  try {
+    // Descobre o dono pelo e-mail. (A regra "sem select antes do insert" vale
+    // para lancamentos; aqui so se le a tabela usuarios.)
+    const { data: usuario, error: erroUsuario } = await supabase
+      .from("usuarios")
+      .select("user_id")
+      .eq("email", campos.email.trim().toLowerCase())
+      .maybeSingle();
+
+    if (erroUsuario) {
+      console.error("Supabase recusou a busca do usuario:", erroUsuario);
+      return res.status(500).json({ erro: "falha_ao_gravar" });
+    }
+    if (!usuario) return res.status(422).json({ erro: "usuario_nao_encontrado" });
+
+    const linha = {
+      user_id: usuario.user_id,
+      conta_id,
+      categoria_id,
+      tipo: "saida",
+      valor,
+      data_lancamento,
+      descricao: campos.descricao ?? null,
+    };
+
+    // O submissionId do Tally nao e gravado. Sem ele nao ha como reconhecer
+    // reenvio: se o Tally mandar a mesma resposta duas vezes, viram dois lancamentos.
+    const { data, error } = await supabase
+      .from("lancamentos")
+      .insert(linha)
+      .select("lancamento_id")
+      .single();
+
+    if (error) {
+      console.error("Supabase recusou o insert do Tally:", error);
+      return res.status(500).json({ erro: "falha_ao_gravar" });
+    }
+
+    return res.status(201).json({ lancamento_id: data.lancamento_id });
+  } catch (err) {
+    console.error("Erro ao falar com o Supabase:", err);
+    return res.status(500).json({ erro: "falha_ao_gravar" });
+  }
+});
 
 app.use(express.json());
 
@@ -78,7 +201,7 @@ function centavos(valor) {
 const TAMANHO_PAGINA = 1000; // limite padrao de linhas por consulta no Supabase
 
 app.get("/health", (req, res) => {
-  res.status(200).json({ servico: "financas-claudia", versao: "1.2.0" });
+  res.status(200).json({ servico: "financas-claudia", versao: "1.3.0" });
 });
 
 app.post("/lancamentos", async (req, res) => {
