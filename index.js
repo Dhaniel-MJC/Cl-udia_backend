@@ -35,13 +35,14 @@ if (!TALLY_SECRET) {
   console.warn("TALLY_SECRET nao definido: POST /webhooks/tally vai recusar tudo com 401.");
 }
 
-// Compara em tempo constante para nao revelar o segredo pelo tempo de resposta.
-// Os dois lados viram hash SHA-256 para ter o mesmo tamanho (exigencia do timingSafeEqual).
+// Compara o texto puro em tempo constante para nao revelar o segredo pelo
+// tempo de resposta. O timingSafeEqual exige tamanhos iguais: com tamanho
+// diferente recusa direto (revela so o tamanho, nao o conteudo).
 function segredoConfere(recebido) {
   if (!TALLY_SECRET || typeof recebido !== "string") return false;
-  const a = crypto.createHash("sha256").update(recebido).digest();
-  const b = crypto.createHash("sha256").update(TALLY_SECRET).digest();
-  return crypto.timingSafeEqual(a, b);
+  const a = Buffer.from(recebido);
+  const b = Buffer.from(TALLY_SECRET);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 function exigirSegredoTally(req, res, next) {
